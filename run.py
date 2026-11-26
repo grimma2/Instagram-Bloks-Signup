@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -26,6 +29,10 @@ from bloks.client import MobileBloksCAASignupClient, MobileBloksSignupError
 from bloks.proxies import build_proxies, format_proxy_line, load_proxy_lines, parse_proxy_line
 from email_plugins import list_providers, load_provider
 
+
+load_dotenv()
+
+
 HITS_HEADERS = [
     "Username",
     "Password",
@@ -33,6 +40,8 @@ HITS_HEADERS = [
     "Session ID",
     "Proxy Provider",
     "Proxy",
+    "Session File",
+    "Wizard Session File",
 ]
 
 logging.basicConfig(
@@ -59,26 +68,52 @@ def _load_dotenv(path: Path) -> None:
             os.environ[key] = val
 
 
+def _read_hits(path: Path) -> List[Dict[str, str]]:
+    if not path.is_file() or path.stat().st_size == 0:
+        return []
+    with path.open("r", encoding="utf-8-sig", newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def _write_hits(path: Path, rows: List[Dict[str, str]]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=HITS_HEADERS, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({key: row.get(key, "") for key in HITS_HEADERS})
+
+
 def append_hit(path: Path, row: Dict[str, str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with _hits_lock:
-        new_file = not path.is_file() or path.stat().st_size == 0
-        existing: set[str] = set()
-        if not new_file:
-            with path.open("r", encoding="utf-8-sig", newline="") as fh:
-                for r in csv.DictReader(fh):
-                    u = (r.get("Username") or "").lower()
-                    if u:
-                        existing.add(u)
+        rows = _read_hits(path)
+        existing = {(item.get("Username") or "").lower() for item in rows}
         user = (row.get("Username") or "").lower()
         if user and user in existing:
             log.info("skip duplicate @%s", row.get("Username"))
             return
-        with path.open("a", encoding="utf-8", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=HITS_HEADERS, extrasaction="ignore")
-            if new_file:
-                w.writeheader()
-            w.writerow({k: row.get(k, "") for k in HITS_HEADERS})
+        rows.append(row)
+        _write_hits(path, rows)
+
+
+def _safe_username(username: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", username).strip("._") or "account"
+
+
+def _session_path(username: str, stamp: str) -> Path:
+    return ROOT / "sessions" / f"{_safe_username(username)}_{stamp}.json"
+
+
+def _wizard_session_path(username: str, stamp: str) -> Path:
+    return ROOT / "sessions" / f"{_safe_username(username)}_{stamp}.wizard.json"
+
+
+def _looks_like_email(value: str) -> bool:
+    text = (value or "").strip()
+    if " " in text or text.count("@") != 1:
+        return False
+    local, _, domain = text.partition("@")
+    return bool(local and domain and "." in domain)
 
 
 def create_one(
@@ -86,6 +121,7 @@ def create_one(
     bot_id: int,
     proxy_line: str,
     email_client: Any,
+    signup_email: Optional[str] = None,
 ) -> Optional[Dict[str, str]]:
     cfg = parse_proxy_line(proxy_line)
     if not cfg:
@@ -102,7 +138,7 @@ def create_one(
         email_client=email_client,
     )
     try:
-        creds = client.run(order_attempt=bot_id - 1)
+        creds = client.run(email=signup_email, order_attempt=bot_id - 1)
     except MobileBloksSignupError as exc:
         log.error("[bot-%s] fail: %s", bot_id, exc)
         return None
@@ -114,6 +150,20 @@ def create_one(
         log.error("[bot-%s] fail: no creds", bot_id)
         return None
 
+    username = creds.get("username") or f"bot{bot_id}"
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    session_file = _session_path(username, stamp)
+    wizard_file = _wizard_session_path(username, stamp)
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    session_file.write_text(
+        json.dumps(client.instagrapi_settings(proxy=paste), indent=2),
+        encoding="utf-8",
+    )
+    wizard_file.write_text(
+        json.dumps(client.safari_web_settings(), indent=2),
+        encoding="utf-8",
+    )
+
     hit = {
         "Username": creds.get("username") or "",
         "Password": creds.get("password") or "",
@@ -121,6 +171,8 @@ def create_one(
         "Session ID": creds.get("session_id") or "",
         "Proxy Provider": "",
         "Proxy": paste,
+        "Session File": str(session_file.relative_to(ROOT)),
+        "Wizard Session File": str(wizard_file.relative_to(ROOT)),
     }
     log.info("[bot-%s] hit @%s %s", bot_id, hit["Username"], hit["Email"])
     return hit
@@ -139,6 +191,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--bots", type=int, default=1, help="worker count")
     ap.add_argument("--hits", default="hits.csv", help="output csv")
     ap.add_argument("--list-emails", action="store_true", help="list plugins")
+    ap.add_argument(
+        "--manual",
+        action="store_true",
+        help="one test bot: type your email, then the verification code",
+    )
     args = ap.parse_args(argv)
 
     if args.list_emails:
@@ -157,6 +214,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         log.error("no proxies in %s", proxies_path)
         return 2
 
+    hits_path = Path(args.hits)
+    if args.manual:
+        signup_email = ""
+        while not _looks_like_email(signup_email):
+            signup_email = input("Введите свой email: ").strip()
+            if not _looks_like_email(signup_email):
+                log.error("нужен адрес вида name@domain")
+        log.info("manual bot=1 email=%s hits=%s", signup_email, hits_path)
+        hit = create_one(
+            bot_id=1,
+            proxy_line=lines[0],
+            email_client=None,
+            signup_email=signup_email,
+        )
+        ok = 0
+        if hit and hit.get("Username") and hit.get("Session ID"):
+            append_hit(hits_path, hit)
+            ok = 1
+        log.info("done %s/1 -> %s", ok, hits_path.resolve())
+        return 0 if ok else 1
+
     try:
         email_client = load_provider(args.email)
     except Exception as exc:
@@ -171,7 +249,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             log.warning("balance check failed: %s", exc)
 
     bots = max(1, int(args.bots))
-    hits_path = Path(args.hits)
     log.info(
         "start bots=%s proxies=%s email=%s hits=%s",
         bots,

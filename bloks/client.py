@@ -22,10 +22,14 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote
+from datetime import datetime, timezone
+from urllib.parse import quote, unquote
+from zoneinfo import ZoneInfo
 
 import names
 from curl_cffi import requests as curl_requests
+
+from .util import prompt_input
 
 logger = logging.getLogger(__name__)
 
@@ -539,7 +543,8 @@ class MobileBloksCAASignupClient:
         self.timezone = timezone or "America/Chicago"
 
         # Safari UA; TLS via chrome impersonate (curl_cffi has no Safari JA3).
-        self.impersonate = "chrome142"
+        self.impersonate = os.environ.get("BROWSER_IMPERSONATE", "chrome142")
+        logger.info(f"Using browser impersonate: {self.impersonate}")
         self.session = curl_requests.Session(impersonate=self.impersonate)
         self.user_agent = IPHONE_UA
 
@@ -1583,17 +1588,145 @@ class MobileBloksCAASignupClient:
         )
 
     def _session_cookies(self) -> Dict[str, str]:
+        cookies = self._all_cookies()
+        cookies.setdefault("csrftoken", self.csrf_token or "")
+        cookies.setdefault("ig_did", self.ig_did or "")
+        cookies.setdefault("mid", self.mid or "")
+        cookies.setdefault("datr", self.datr or "")
+        if cookies.get("sessionid"):
+            cookies["sessionid"] = unquote(cookies["sessionid"])
+        return {key: value for key, value in cookies.items() if value}
+
+    def _all_cookies(self) -> Dict[str, str]:
         jar = self.session.cookies
-        out = {
-            "sessionid": jar.get("sessionid") or "",
-            "csrftoken": jar.get("csrftoken") or self.csrf_token or "",
-            "ds_user_id": jar.get("ds_user_id") or "",
-            "ig_did": jar.get("ig_did") or self.ig_did or "",
-            "rur": jar.get("rur") or "",
-            "mid": jar.get("mid") or self.mid or "",
-            "datr": jar.get("datr") or self.datr or "",
-        }
+        get_dict = getattr(jar, "get_dict", None)
+        if callable(get_dict):
+            raw = get_dict()
+            if isinstance(raw, dict):
+                return {str(key): str(value) for key, value in raw.items() if value}
+        out: Dict[str, str] = {}
+        for cookie in jar:
+            name = getattr(cookie, "name", None)
+            value = getattr(cookie, "value", None)
+            if name and value:
+                out[str(name)] = str(value)
         return out
+
+    def _stable_uuid(self, name: str) -> str:
+        seed = f"{self.mid or ''}:{self.ig_did or ''}:{name}"
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, seed))
+
+    def _timezone_offset(self) -> int:
+        try:
+            current = datetime.now(ZoneInfo(self.timezone))
+            delta = current.utcoffset()
+        except Exception:
+            delta = None
+        if delta is None:
+            return 0
+        return int(delta.total_seconds())
+
+    def instagrapi_settings(self, proxy: str = "") -> Dict[str, Any]:
+        """Settings dict accepted by instagrapi Client.load_settings."""
+        cookies = self._session_cookies()
+        sessionid = cookies.get("sessionid") or ""
+        ds_user_id = cookies.get("ds_user_id") or ""
+        mid = cookies.get("mid") or self.mid or ""
+        ig_did = cookies.get("ig_did") or self.ig_did or self._stable_uuid("ig_did")
+        android_hex = uuid.uuid5(uuid.NAMESPACE_URL, f"{mid}:android").hex[:16]
+        country_codes = {"US": 1, "GB": 44, "DE": 49, "FR": 33, "CA": 1}
+        return {
+            "uuids": {
+                "phone_id": self.waterfall_id,
+                "uuid": ig_did,
+                "client_session_id": self._stable_uuid("client_session_id"),
+                "advertising_id": self._stable_uuid("advertising_id"),
+                "android_device_id": f"android-{android_hex}",
+                "request_id": self._stable_uuid("request_id"),
+                "tray_session_id": self._stable_uuid("tray_session_id"),
+            },
+            "mid": mid,
+            "ig_u_rur": cookies.get("rur") or None,
+            "ig_www_claim": None,
+            "authorization_data": {
+                "ds_user_id": ds_user_id,
+                "sessionid": sessionid,
+                "should_use_header_over_cookies": True,
+            },
+            "cookies": cookies,
+            "last_login": datetime.now(timezone.utc).timestamp(),
+            "device_settings": {},
+            "user_agent": self.user_agent,
+            "public_user_agent": self.user_agent,
+            "country": self.country,
+            "country_code": country_codes.get(self.country, 1),
+            "locale": "en_US" if self.language == "en" else self.language,
+            "timezone_offset": self._timezone_offset(),
+            "timezone_name": self.timezone,
+            "public_transport": "curl",
+            "public_transport_impersonate": self.impersonate,
+            "proxy": (self.proxies or {}).get("https") or (self.proxies or {}).get("http") or "",
+            "signup_device": {
+                "kind": "iphone_safari_web",
+                "user_agent": self.user_agent,
+                "tls_impersonate": self.impersonate,
+                "viewport": "390x699",
+                "country": self.country,
+                "language": self.language,
+                "timezone": self.timezone,
+                "waterfall_id": self.waterfall_id,
+                "machine_id": mid,
+                "ig_did": ig_did,
+                "proxy": proxy,
+            },
+        }
+
+    def safari_web_settings(self) -> Dict[str, Any]:
+        """State dict accepted by insta_wizard SafariWebClient.load_state."""
+        cookies = dict(self._session_cookies())
+        sessionid = cookies.get("sessionid") or ""
+        if sessionid and not cookies.get("ds_user_id"):
+            user_match = re.match(r"^\s*(\d+)", sessionid)
+            if user_match:
+                cookies["ds_user_id"] = user_match.group(1)
+        cookies.setdefault("wd", "390x699")
+        cookies.setdefault("dpr", "3")
+        locale = "en_US" if self.language == "en" else self.language
+        return {
+            "device": {
+                "browser": "safari",
+                "major_version": 26,
+                "full_version": "26.5.2",
+                "os": "ios",
+                "os_version": "18.7",
+                "arch": "arm64",
+                "mobile": True,
+                "device_model": "iPhone",
+                "viewport_width": 390,
+                "viewport_height": 699,
+                "dpr": 3.0,
+                "locale": locale,
+                "color_scheme": "light",
+            },
+            "local_data": {
+                "www_claim": None,
+                "ajax_hash": self.rev,
+                "web_session_id": self._web_session_id(),
+                "cookies": cookies,
+            },
+            "app_id": "1217981644879628",
+            "asbd_id": "359341",
+            "bloks_version": self.bkv,
+            "bloks_dyn": self.dyn,
+            "bloks_csr": self.csr or "",
+        }
+
+    def _web_session_id(self) -> str:
+        digest = uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"{self.mid or ''}:{self.ig_did or ''}:web_session",
+        ).hex
+        return f"{digest[:6]}:{digest[6:12]}:{digest[12:18]}"
 
     def _warm_homepage(self) -> Dict[str, str]:
         try:
@@ -1715,9 +1848,11 @@ class MobileBloksCAASignupClient:
                 if not code:
                     raise MobileBloksSignupError("No verification code received")
             else:
-                from .util import prompt_input
-
-                code = prompt_input("Enter the verification code sent to your email: ")
+                logger.info(
+                    "Сессия открыта, код ждём на %s. Введите его в этой консоли.",
+                    email,
+                )
+                code = prompt_input(f"Код для {email}: ")
                 if not code:
                     raise MobileBloksSignupError("No verification code entered")
             self._record("verification_code", True, f"code={code}", time.time() - t0)

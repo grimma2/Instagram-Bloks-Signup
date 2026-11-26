@@ -1,6 +1,7 @@
 .env
 proxies.txt
 hits.csv
+sessions/
 __pycache__/
 *.pyc
 .venv/
